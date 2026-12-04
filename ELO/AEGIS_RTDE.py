@@ -23,12 +23,12 @@ try:  # Permite executar como arquivo ou importar como pacote.
     from . import aegis_config
     from .Projeto_Robotica import AegisApp
     from .rtde_telemetry import RobotTelemetry
-    from .sensor_leader import ModeloSensorLeader
+    from .sensor_leader import ModeloSensorLeader, VigiaSemMao
 except ImportError:
     import aegis_config
     from Projeto_Robotica import AegisApp
     from rtde_telemetry import RobotTelemetry
-    from sensor_leader import ModeloSensorLeader
+    from sensor_leader import ModeloSensorLeader, VigiaSemMao
 
 
 # --- Configuração do controle (valores do ur_rtde.py) ----------------------
@@ -58,6 +58,20 @@ VARREDURA_PUNHO = [
     (0.0, 0.0, 1.2), (0.0, 0.0, -1.2),
     (0.4, 0.4, 0.8), (-0.4, -0.4, -0.8),
 ]
+
+
+# Payload do leader estimado pelo sensor (limites de segurança; UR3e aguenta 3 kg).
+PAYLOAD_MIN = 0.0      # kg
+PAYLOAD_MAX = 1.5      # kg
+
+# Vigia de "sem mão" no leader (independe da precisão do modelo do sensor).
+# Medido no UR3e parado: ruído do sensor ~0,10 N (desvio padrão em 1 s) e
+# leitura falsa de até ~7 N longe do zero.
+VIGIA_JANELA = 1.0     # s   janela observada em force mode
+VIGIA_DESVIO = 0.25    # N   variação abaixo disso = força parada (sem mão)
+VIGIA_FMAX = 12.0      # N   acima disso é claramente uma mão, nunca solta
+VIGIA_PAUSA = 1.5      # s   depois de soltar, não volta ao force mode antes disso
+TAU_DERIVA = 2.0       # s   leader parado: tempo para absorver a deriva do sensor
 
 
 def _perto_singularidade(q, pose_tcp) -> bool:
@@ -108,6 +122,7 @@ class _JoshuaRTDEWorker(QThread):
         super().__init__()
         self.cfg = dict(cfg) if cfg is not None else aegis_config.carregar()
         self.modelo_leader = ModeloSensorLeader()
+        self.payload_aplicado = None
         self._mr = self._fr = None
         self._proxima_telemetria = 0.0
         self.master_ip = master_ip
@@ -117,7 +132,7 @@ class _JoshuaRTDEWorker(QThread):
         self._pause_requested = threading.Event()
         self._tracking_ready = threading.Event()
         self._commands: queue.Queue[str] = queue.Queue()
-        self._info = {"leader": "—", "f_follower": None, "reflexao": "—", "garra": "—"}
+        self._info = {"leader": "—", "mao_lider": None, "f_follower": None, "reflexao": "—", "garra": "—"}
 
     # --- comandos vindos da interface (thread da GUI) ---------------------
     def request_stop(self):
@@ -198,6 +213,52 @@ class _JoshuaRTDEWorker(QThread):
     def _mover_home(self, ctrl, nome):
         self._status(f"Movendo o {nome} para Home...")
         self._mover_juntas(ctrl, JOINT_HOME, nome)
+
+    def _media_forca(self, mr, duracao=0.3):
+        forcas, t_fim = [], time.monotonic() + duracao
+        while time.monotonic() < t_fim:
+            forcas.append(mr.getActualTCPForce()[:3])
+            time.sleep(0.008)
+        return [sum(f[i] for f in forcas) / len(forcas) for i in range(3)]
+
+    def _corrigir_payload_leader(self, mc, mr) -> bool:
+        """Estima a massa real da ferramenta do leader e aplica como payload.
+
+        Com o payload menor que o real (estava 0,05 kg), a compensação de
+        gravidade falha: em teach mode o leader desce sozinho e o sensor mede
+        uma força vertical falsa. O termo "a" do modelo do sensor é
+        justamente esse erro de peso. O sinal da relação leitura x payload é
+        medido na hora (sobe o payload 0,2 kg por um instante), então não
+        depende da convenção do sensor. Vale só durante a sessão: o payload
+        original volta ao encerrar.
+        """
+        if not self.modelo_leader.pronto:
+            return False
+        p0 = float(mr.getPayload())
+        cog = list(mr.getPayloadCog())
+        f1 = self._media_forca(mr)
+        mc.setPayload(p0 + 0.2, cog)
+        time.sleep(0.3)
+        f2 = self._media_forca(mr)
+        mc.setPayload(p0, cog)
+        time.sleep(0.3)
+        ganho = (f2[2] - f1[2]) / 0.2          # N por kg de payload configurado
+        if abs(ganho) < 0.5 * 9.81:            # resposta fraca: não confia
+            self._status("Não foi possível medir o payload do leader; mantendo o atual.", "aviso")
+            return False
+        delta = -float(self.modelo_leader.a[2]) / ganho
+        novo = min(max(p0 + delta, PAYLOAD_MIN), PAYLOAD_MAX)
+        if abs(novo - p0) < 0.02:
+            self._status(f"Payload do leader confere: {p0:.2f} kg.")
+            return False
+        mc.setPayload(novo, cog)
+        time.sleep(0.3)
+        self.payload_aplicado = novo
+        self._status(
+            f"Payload do leader corrigido de {p0:.2f} kg para {novo:.2f} kg (estimado pelo sensor). "
+            "Vale só nesta sessão; para fixar, ajuste no pendant.", "aviso"
+        )
+        return True
 
     def _varrer_sensor_leader(self, mc, mr):
         """Gira o punho do leader por algumas orientações e mede o desvio do sensor.
@@ -311,6 +372,7 @@ class _JoshuaRTDEWorker(QThread):
         master_control = master_receive = None
         follower_control = follower_receive = None
         garra = None
+        payload_original = None
         teach_mode = False
         force_mode = False
         servo_active = False
@@ -348,6 +410,8 @@ class _JoshuaRTDEWorker(QThread):
             follower_control = RTDEControl(self.follower_ip)
             follower_receive = RTDEReceive(self.follower_ip)
             self._mr, self._fr = master_receive, follower_receive
+            # Payload original do leader, para devolver ao encerrar.
+            payload_original = (float(master_receive.getPayload()), list(master_receive.getPayloadCog()))
             self._emitir_telemetria()
             self._status("RTDE conectado aos dois robôs.")
             self._info_set(leader="travado", reflexao="inativa" if self.cfg["reflexao"] else "desligada")
@@ -367,8 +431,11 @@ class _JoshuaRTDEWorker(QThread):
             proximo_grafico = 0.0
             t_ultimo_ciclo = None
             leader_parado_desde = None
-            ultimo_zero_lider = 0.0      # última amostra parada do sensor do leader
-            ultimo_ajuste_modelo = 0.0
+            f_lider_tela = 0.0
+            vigia = VigiaSemMao(VIGIA_JANELA, VIGIA_DESVIO, VIGIA_FMAX)
+            ref_sem_mao = None           # força quando o vigia soltou o leader
+            ultimo_vigia = 0.0
+            disparos_vigia = []
             ultimo_aviso_sing = 0.0
 
             # Estado da reflexão de força (recalibrado a cada Home/retomada).
@@ -408,6 +475,12 @@ class _JoshuaRTDEWorker(QThread):
                         master_control.zeroFtSensor()
                         time.sleep(0.2)
                         self._varrer_sensor_leader(master_control, master_receive)
+                        if (self.cfg["corrigir_payload"]
+                                and self._corrigir_payload_leader(master_control, master_receive)):
+                            # Com o peso certo, mede de novo o que sobrou do desvio.
+                            master_control.zeroFtSensor()
+                            time.sleep(0.2)
+                            self._varrer_sensor_leader(master_control, master_receive)
                         master_control.forceModeSetDamping(self.cfg["amortecimento"])
                         master_control.forceModeSetGainScaling(self.cfg["ganho_forca"])
                         reiniciar_calibracao()
@@ -517,12 +590,48 @@ class _JoshuaRTDEWorker(QThread):
                         f_bruta_lider = master_receive.getActualTCPForce()[:3]
                         f_corr_lider = self.modelo_leader.corrigir(pose_lider, f_bruta_lider)
                         f_lider = float(math.sqrt(sum(x * x for x in f_corr_lider)))
+                        f_lider_tela = f_lider
                         # Histerese: entra em force mode acima de "força para guiar" e
                         # só sai abaixo de "força para soltar". Sem a mão, o leader
                         # fica em teach mode, que não anda sozinho.
                         f_entra = self.cfg["f_entra_force"]
                         f_sai = min(self.cfg["f_sai_force"], 0.8 * f_entra)
-                        mao = f_lider > (f_sai if force_mode else f_entra)
+                        if force_mode:
+                            mao = f_lider > f_sai
+                        elif ref_sem_mao is not None:
+                            # Depois que o vigia soltou o leader: só volta ao force
+                            # mode se a força MUDAR (mão nova), não pelo mesmo desvio.
+                            # Espera um pouco: o teach mode pode ceder um pouco ao
+                            # assumir, e isso não é mão.
+                            dif = [a - b for a, b in zip(f_corr_lider, ref_sem_mao)]
+                            mao = (agora - ultimo_vigia > VIGIA_PAUSA
+                                   and math.sqrt(sum(x * x for x in dif)) > f_entra)
+                        else:
+                            mao = f_lider > f_entra
+
+                        # Vigia de "sem mão": a mão nunca aplica força perfeitamente
+                        # constante; o desvio do sensor, sim. Força quase constante
+                        # por VIGIA_JANELA s em force mode = ninguém segurando o
+                        # leader, que estaria andando sozinho. Volta ao teach mode.
+                        if force_mode and mao:
+                            disparou, medias = vigia.sem_mao(agora, f_corr_lider)
+                            if disparou:
+                                mao = False
+                                ref_sem_mao = medias
+                                disparos_vigia = [t for t in disparos_vigia if agora - t < 15.0] + [agora]
+                                ultimo_vigia = agora
+                                if len(disparos_vigia) >= 3:
+                                    self._status(
+                                        "O leader está voltando ao force mode sozinho (teach mode cedendo). "
+                                        "Confira o payload do UR3e ou use Zerar e recalibrar.", "erro"
+                                    )
+                                else:
+                                    self._status(
+                                        f"Leader sem mão detectada (força parada em {f_lider:.1f} N, "
+                                        "desvio do sensor): voltando ao teach mode.", "aviso"
+                                    )
+                        else:
+                            vigia.limpar()
 
                         # Perto de singularidade o force mode pode disparar o
                         # leader; nesse caso fica em teach mode (move só à mão).
@@ -552,23 +661,24 @@ class _JoshuaRTDEWorker(QThread):
                                 teach_mode = True
                                 leader_parado_desde = None
                                 self._info_set(leader="teach")
-                            # Leader parado e sem mão: a leitura é só o desvio do
-                            # sensor nessa orientação. Vira amostra do modelo, que
-                            # assim acompanha poses novas e o aquecimento do sensor.
+                            # Leader parado em teach mode e sem mão: a leitura é só
+                            # o desvio do sensor (pose + aquecimento). A correção
+                            # acompanha e mantém "mão no leader" perto de zero, para
+                            # a deriva nunca chegar à força para guiar.
                             v_lider = math.sqrt(
                                 sum(x * x for x in master_receive.getActualTCPSpeed()[:3])
                             )
                             if v_lider < 0.003:
                                 if leader_parado_desde is None:
                                     leader_parado_desde = agora
-                                elif (agora - leader_parado_desde > 0.5
-                                      and agora - ultimo_zero_lider > 0.5
-                                      and f_lider < 2.0):
-                                    self.modelo_leader.adicionar(pose_lider, f_bruta_lider, fixa=False)
-                                    ultimo_zero_lider = agora
-                                    if agora - ultimo_ajuste_modelo > 1.0:
-                                        self.modelo_leader.ajustar()
-                                        ultimo_ajuste_modelo = agora
+                                elif agora - leader_parado_desde > 0.5 and (
+                                    f_lider < f_entra or (ref_sem_mao is not None and f_lider < VIGIA_FMAX)
+                                ):
+                                    self.modelo_leader.acompanhar_deriva(
+                                        pose_lider, f_bruta_lider, dt_ciclo, TAU_DERIVA
+                                    )
+                                    if ref_sem_mao is not None and f_lider < 0.3:
+                                        ref_sem_mao = None  # desvio já absorvido
                             else:
                                 leader_parado_desde = None
 
@@ -592,7 +702,7 @@ class _JoshuaRTDEWorker(QThread):
 
                 now = time.monotonic()
                 if now >= next_info_at:
-                    self._info_set(f_follower=round(f_mag))
+                    self._info_set(f_follower=round(f_mag), mao_lider=round(f_lider_tela, 1))
                     next_info_at = now + 0.25
 
             self._estado("parando")
@@ -612,6 +722,9 @@ class _JoshuaRTDEWorker(QThread):
                 self._try_call(master_control, "forceModeStop")
             if teach_mode:
                 self._try_call(master_control, "endTeachMode")
+            if self.payload_aplicado is not None and payload_original is not None:
+                # Devolve o payload do pendant: a correção vale só na sessão.
+                self._try_call(master_control, "setPayload", *payload_original)
             self._tracking_ready.clear()
             self._mr = self._fr = None
             self._try_call(follower_control, "stopScript")
@@ -620,7 +733,7 @@ class _JoshuaRTDEWorker(QThread):
             self._try_call(follower_receive, "disconnect")
             self._try_call(master_control, "disconnect")
             self._try_call(follower_control, "disconnect")
-            self._info_set(leader="—", f_follower=None, reflexao="—", garra="—")
+            self._info_set(leader="—", mao_lider=None, f_follower=None, reflexao="—", garra="—")
             if self.estado != "erro":  # não apaga a mensagem de erro da tela
                 self._status("Controle dos robôs desconectado.")
 

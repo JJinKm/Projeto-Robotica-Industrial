@@ -426,6 +426,7 @@ class AegisApp(QWidget):
         self.indicator_values = {}
         for col, (key, caption) in enumerate((
             ("leader", "Leader"),
+            ("mao_lider", "Mão no leader"),
             ("f_follower", "Força no follower"),
             ("reflexao", "Reflexão de força"),
             ("garra", "Garra"),
@@ -439,7 +440,7 @@ class AegisApp(QWidget):
             value = label("—", "metricValue")
             tile_layout.addWidget(value)
             self.indicator_values[key] = value
-            indicators.addWidget(tile, col // 4, col % 4)
+            indicators.addWidget(tile, col // 5, col % 5)
         box.addLayout(indicators)
         layout.addWidget(widget)
 
@@ -617,14 +618,18 @@ class AegisApp(QWidget):
 
     def set_indicators(self, info):
         f = info.get("f_follower")
+        m = info.get("mao_lider")
         valores = {
             "leader": info.get("leader", "—"),
+            # Força da mão no leader já sem o desvio do sensor.
+            "mao_lider": "—" if m is None else f"{m:.1f} N",
             "f_follower": "—" if f is None else f"{f:.0f} N",
             "reflexao": info.get("reflexao", "—"),
             "garra": info.get("garra", "—"),
         }
         for key, value in valores.items():
-            self.indicator_values[key].setText(str(value).capitalize() if key != "f_follower" else value)
+            numerico = key in ("f_follower", "mao_lider")
+            self.indicator_values[key].setText(value if numerico else str(value).capitalize())
 
     @staticmethod
     def _set_level(widget, nivel):
@@ -958,6 +963,9 @@ class AegisApp(QWidget):
              "Acima disso o leader sai do teach mode e passa a seguir a mão."),
             ("Força para soltar", numero("f_sai_force", "N", 1, 0.1, ""),
              "Abaixo disso o leader volta ao teach mode (parado). Fica abaixo da força para guiar."),
+            ("Corrigir payload", self._checkbox("corrigir_payload", "Estimar no Home"),
+             "Mede a massa real da ferramenta do UR3e e aplica só durante a sessão. "
+             "Payload errado faz o leader descer sozinho em teach mode."),
         ])
 
         self.reflexao_ativa = QCheckBox("Ativada")
@@ -989,6 +997,11 @@ class AegisApp(QWidget):
         layout.addLayout(actions)
         layout.addStretch()
         self._mostrar_configuracoes(self.config)
+
+    def _checkbox(self, chave, texto):
+        caixa = QCheckBox(texto)
+        self.settings_widgets[chave] = caixa
+        return caixa
 
     def _mostrar_configuracoes(self, cfg):
         for chave, campo in self.settings_widgets.items():

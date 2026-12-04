@@ -19,6 +19,7 @@ PADROES = {
     "ganho_forca": 2.0,             # 0..2
     "f_entra_force": 1.1,           # N
     "f_sai_force": 0.6,             # N
+    "corrigir_payload": True,       # estima a massa da ferramenta do leader no Home
     "reflexao": True,
     "k_reflexao": 0.1,              # N no leader por N no follower
     "zona_morta_reflexao": 60.0,    # N (gravação real: falsos contatos até ~53 N)

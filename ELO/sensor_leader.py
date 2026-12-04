@@ -33,6 +33,42 @@ def rotvec_para_matriz(rv) -> np.ndarray:
     return np.eye(3) + math.sin(ang) * K + (1 - math.cos(ang)) * (K @ K)
 
 
+class VigiaSemMao:
+    """Detecta o leader em force mode sem ninguém segurando.
+
+    A mão nunca aplica força perfeitamente constante; o desvio do sensor,
+    sim. Se a força corrigida ficar quase parada por `janela` s (desvio
+    padrão < `desvio_max`) e abaixo de `fmax`, ninguém está segurando: o
+    leader estaria andando sozinho na direção do desvio. Não depende da
+    precisão do modelo do sensor.
+    """
+
+    def __init__(self, janela=1.0, desvio_max=0.15, fmax=4.0):
+        self.janela, self.desvio_max, self.fmax = janela, desvio_max, fmax
+        self.amostras: deque = deque()
+
+    def limpar(self):
+        self.amostras.clear()
+
+    def sem_mao(self, agora, f_corr) -> tuple[bool, list | None]:
+        """Registra uma amostra em force mode. Retorna (sem_mao, força média)."""
+        self.amostras.append((agora, tuple(float(x) for x in f_corr[:3])))
+        while self.amostras and agora - self.amostras[0][0] > self.janela:
+            self.amostras.popleft()
+        if agora - self.amostras[0][0] < 0.9 * self.janela:
+            return False, None
+        n = len(self.amostras)
+        medias = [sum(f[i] for _, f in self.amostras) / n for i in range(3)]
+        desvio = math.sqrt(sum(
+            sum((f[i] - medias[i]) ** 2 for _, f in self.amostras) / n for i in range(3)
+        ))
+        modulo = math.sqrt(sum(m * m for m in medias))
+        if desvio < self.desvio_max and modulo < self.fmax:
+            self.amostras.clear()
+            return True, medias
+        return False, None
+
+
 class ModeloSensorLeader:
     """Amostras "fixas" vêm da varredura do punho (orientações variadas) e
     nunca saem; as "online" vêm do leader parado durante a operação e
@@ -46,6 +82,7 @@ class ModeloSensorLeader:
         self.online: deque = deque(maxlen=self.MAX_ONLINE)
         self.a = np.zeros(3)
         self.b = np.zeros(3)
+        self.deriva = np.zeros(3)   # deriva térmica, no referencial do sensor
         self.pronto = False
         self.erro_rms = None
 
@@ -54,6 +91,7 @@ class ModeloSensorLeader:
         self.online.clear()
         self.a = np.zeros(3)
         self.b = np.zeros(3)
+        self.deriva = np.zeros(3)
         self.pronto = False
         self.erro_rms = None
 
@@ -99,9 +137,21 @@ class ModeloSensorLeader:
         return True
 
     def prever(self, pose_tcp) -> np.ndarray:
+        R = rotvec_para_matriz(pose_tcp[3:6])
         if not self.pronto:
-            return np.zeros(3)
-        return self.a + rotvec_para_matriz(pose_tcp[3:6]) @ self.b
+            return R @ self.deriva
+        return self.a + R @ (self.b + self.deriva)
+
+    def acompanhar_deriva(self, pose_tcp, forca, dt: float, tau: float = 2.0) -> None:
+        """Leader parado e sem mão: puxa a força corrigida para zero aos poucos.
+
+        O sensor do UR3e aquece e a leitura deriva (~0,7 N em minutos, medido
+        na operação). A deriva fica no referencial do sensor, então a
+        correção também: continua valendo quando o leader muda de pose.
+        """
+        R = rotvec_para_matriz(pose_tcp[3:6])
+        resto = self.corrigir(pose_tcp, forca)
+        self.deriva = self.deriva + min(dt / tau, 1.0) * (R.T @ resto)
 
     def corrigir(self, pose_tcp, forca) -> np.ndarray:
         """Força do leader sem o desvio do sensor (referencial da base)."""

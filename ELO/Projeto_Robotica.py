@@ -1,17 +1,26 @@
 import math
 import sys
+import time
+from collections import deque
 from pathlib import Path
 
+import pyqtgraph as pg
+
 from PySide6.QtCore import Qt, QTimer, QRect, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QStackedWidget,
@@ -22,17 +31,19 @@ from PySide6.QtWidgets import (
 )
 
 try:
+    from . import aegis_config
     from .robot_view import RobotArmView
     from .camera_panel import CameraPanel
     from .focus_overlay import CameraFocusOverlay
 except ImportError:
+    import aegis_config
     from robot_view import RobotArmView
     from camera_panel import CameraPanel
     from focus_overlay import CameraFocusOverlay
 
 
-# Interface AEGIS. A telemetria continua opcional e os controles de movimento
-# permanecem simulados; este arquivo não envia comandos de movimento ao RTDE.
+# Interface AEGIS (tela). Este arquivo não envia comandos de movimento ao RTDE;
+# o controle dos robôs fica em AEGIS_RTDE.py.
 STYLE = """
 QWidget { background:#06140F; color:#F0F6F1; font-family:'Segoe UI'; font-size:14px; }
 QFrame#sidebar { background:#04100C; border:1px solid #173A28; border-radius:20px; }
@@ -74,15 +85,36 @@ QPushButton#nav:hover { background:#10291A; color:#F4F8F3; }
 QPushButton#nav:checked { background:#28562B; color:#C0FF67; border:1px solid #5E9E36; }
 QPushButton#primary { background:#91EA32; color:#10200D; border:0; font-weight:750; }
 QPushButton#primary:hover { background:#A5F54A; }
-QPushButton#demo { background:#112A1C; color:#B5FF5B; border:1px solid #47763B; }
 QPushButton#heroButton { background:#9AF13A; color:#11210D; border:0; border-radius:12px; padding:12px 18px; font-weight:750; }
 QPushButton#heroButton:hover { background:#B0FF5E; }
 QPushButton#tileButton { text-align:left; background:transparent; border:0; color:#A9F046; padding:4px 0; }
-QPushButton#danger { background:#321817; color:#FF7770; border:1px solid #A83C35; }
+QPushButton#danger { background:#5A1A16; color:#FFE3E0; border:1px solid #D9534A; font-weight:750; }
+QPushButton#danger:hover { background:#7A231D; border-color:#FF7770; }
+QPushButton#danger:disabled { background:#1A1110; color:#6E5654; border-color:#3A2422; }
+QPushButton#primary:disabled { background:#1C2E18; color:#5E7A55; }
+QLabel#badge[nivel="aviso"] { background:#33270C; color:#FFCF66; border-color:#8A6A1F; }
+QLabel#badge[nivel="erro"] { background:#3A1412; color:#FF9C95; border-color:#A83C35; }
+QLabel#stateChip { border-radius:10px; padding:5px 11px; font-size:12px; font-weight:800; letter-spacing:1px; background:#13241A; color:#A0B5A5; border:1px solid #2A4A35; }
+QLabel#stateChip[nivel="info"] { background:#123522; color:#B5FF5B; border-color:#28633C; }
+QLabel#stateChip[nivel="ok"] { background:#91EA32; color:#10200D; border-color:#91EA32; }
+QLabel#stateChip[nivel="aviso"] { background:#33270C; color:#FFCF66; border-color:#8A6A1F; }
+QLabel#stateChip[nivel="erro"] { background:#D9534A; color:#FFFFFF; border-color:#D9534A; }
+QPlainTextEdit#eventLog { background:#07170F; color:#CFE0D2; border:1px solid #244B33; border-radius:10px; padding:8px; font-family:Consolas; font-size:12px; }
+QLineEdit:disabled { color:#7E9585; border-color:#1B3524; }
+QDoubleSpinBox { background:#07170F; color:#EDF5ED; border:1px solid #31553A; border-radius:8px; padding:7px 8px; min-width:110px; selection-background-color:#4C8C2E; }
+QDoubleSpinBox:disabled, QComboBox:disabled, QCheckBox:disabled { color:#7E9585; border-color:#1B3524; }
+QCheckBox { spacing:8px; }
+QCheckBox::indicator { width:18px; height:18px; border:1px solid #47763B; border-radius:5px; background:#07170F; }
+QCheckBox::indicator:checked { background:#91EA32; border-color:#91EA32; }
 QPushButton#selected { background:#28562B; color:#C0FF67; border:1px solid #5E9E36; }
 QLineEdit, QComboBox { background:#07170F; color:#EDF5ED; border:1px solid #31553A; border-radius:8px; padding:9px 10px; selection-background-color:#4C8C2E; }
 QComboBox QAbstractItemView { background:#0A2117; color:#EDF5ED; selection-background-color:#28562B; border:1px solid #31553A; }
 """
+
+
+def nome_exibido(robo):
+    """Nome mostrado na tela. A chave interna "UR5e" é o follower, que é um UR5 (CB3)."""
+    return {"UR5e": "UR5"}.get(robo, robo)
 
 
 def label(text, name=None):
@@ -107,6 +139,8 @@ class AegisApp(QWidget):
     iniciar_solicitado = Signal()
     pausar_retomar_solicitado = Signal()
     home_solicitado = Signal()
+    parar_solicitado = Signal()
+    recalibrar_solicitado = Signal()
 
     def __init__(self):
         super().__init__()
@@ -115,10 +149,6 @@ class AegisApp(QWidget):
         self.setMinimumSize(690, 480)
         self.setStyleSheet(STYLE)
 
-        self.running = False
-        self.paused = False
-        self.t = 0.0
-        self.scale = 1.0
         # Posição inicial visual da garra no modelo 3D; ainda não é gPO real.
         self.gripper_position = 255
         self.positions = {
@@ -133,8 +163,9 @@ class AegisApp(QWidget):
             "UR3e": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             "UR5e": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
         }
-        # None mantém a aplicação estritamente no modo simulado.
-        # Um adaptador RTDE só pode ser fornecido e conectado explicitamente.
+        # Parâmetros salvos neste computador (tela Configurações).
+        self.config = aegis_config.carregar()
+        # Leitor RTDE; conectado pelo botão Iniciar.
         self.telemetry_source = None
         self.values = {}
         self.monitor_values = {}
@@ -188,7 +219,6 @@ class AegisApp(QWidget):
         pages = [
             ("INÍCIO", ["Início"]),
             ("ESPAÇO DE TRABALHO", ["Dashboard", "Operação"]),
-            ("ACOMPANHAMENTO", ["Monitoramento"]),
             ("SISTEMA", ["Configurações"]),
         ]
         index = 0
@@ -211,7 +241,6 @@ class AegisApp(QWidget):
         self.make_home()
         self.make_dashboard()
         self.make_operation()
-        self.make_monitoring()
         self.make_settings()
         self.show_page(0)
 
@@ -268,9 +297,8 @@ class AegisApp(QWidget):
         tiles.setVerticalSpacing(14)
         menu_items = [
             ("01", "Visão geral", "Veja o estado do sistema e dos robôs.", 1),
-            ("02", "Operação e parâmetros", "Controle a missão e ajuste a escala.", 2),
-            ("03", "Monitoramento", "Acompanhe juntas, pose, forças e torques.", 3),
-            ("04", "Configurações", "Consulte as informações do sistema.", 4),
+            ("02", "Operação", "Controle os robôs e acompanhe telemetria, 3D e câmeras.", 2),
+            ("03", "Configurações", "Consulte as informações do sistema.", 3),
         ]
         for index, (number, title, description, page_index) in enumerate(menu_items):
             tile = QFrame()
@@ -289,21 +317,19 @@ class AegisApp(QWidget):
         layout.addLayout(tiles)
 
         footer = QHBoxLayout()
-        footer.addWidget(label("AEGIS  ·  UR3e Leader  →  UR5e Follower", "muted"), 1)
+        footer.addWidget(label("AEGIS  ·  UR3e Leader  →  UR5 Follower", "muted"), 1)
         layout.addLayout(footer)
         layout.addStretch()
 
     def robot_card(self, name, role):
         widget, layout = card()
-        layout.addWidget(label(name, "robotName"))
+        layout.addWidget(label(nome_exibido(name), "robotName"))
         layout.addWidget(label(role, "muted"))
-        layout.addWidget(label("Estado: disponível no simulador"))
-        layout.addWidget(label("Conexão física: desativada", "muted"))
-        motion = label("Movimento: parado")
+        motion = label("Operação: desconectado")
         layout.addWidget(motion)
         self.status_labels.append(motion)
         layout.addSpacing(8)
-        layout.addWidget(label("TCP • valores simulados", "muted"))
+        layout.addWidget(label("TCP", "muted"))
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -326,24 +352,20 @@ class AegisApp(QWidget):
         status_card, status_layout = card()
         status_header = QHBoxLayout()
         status_header.addWidget(label("Status do sistema", "robotName"), 1)
-        status_header.addWidget(label("MODO DEMONSTRAÇÃO", "badge"))
         status_layout.addLayout(status_header)
 
         status_row = QHBoxLayout()
         status_text = QVBoxLayout()
-        self.summary = label("Simulação pronta • operação parada", "statusValue")
+        self.summary = label("Operação parada", "statusValue")
         self.summary.setObjectName("statusValue")
         status_text.addWidget(self.summary)
-        status_text.addWidget(label("UR3e Leader  →  UR5e Follower", "muted"))
+        status_text.addWidget(label("UR3e Leader  →  UR5 Follower", "muted"))
         status_row.addLayout(status_text, 1)
 
         operation_button = QPushButton("Abrir Operação")
         operation_button.clicked.connect(lambda: self.show_page(2))
         status_row.addWidget(operation_button)
         status_layout.addLayout(status_row)
-
-        self.summary_params = label("Escala de movimento: 1,0×", "muted")
-        status_layout.addWidget(self.summary_params)
         layout.addWidget(status_card)
 
         self.robot_row = QHBoxLayout()
@@ -356,58 +378,270 @@ class AegisApp(QWidget):
     def make_operation(self):
         layout = self.page(
             "Operação",
-            "Controle da missão e ajuste dos parâmetros de movimento",
+            "Controle da missão, telemetria, modelos 3D e câmeras",
         )
         widget, box = card()
-        box.addWidget(label("Controle da operação", "robotName"))
+        header = QHBoxLayout()
+        header.addWidget(label("Controle da operação", "robotName"), 1)
+        self.state_chip = QLabel()
+        self.state_chip.setObjectName("stateChip")
+        header.addWidget(self.state_chip, 0, Qt.AlignVCenter)
+        box.addLayout(header)
+
         self.operation_controls = QHBoxLayout()
         self.operation_controls.setSpacing(10)
-        self.botao_iniciar = QPushButton("▶  Iniciar")
+        self.botao_iniciar = QPushButton("Iniciar")
         self.botao_iniciar.setObjectName("primary")
         self.botao_iniciar.clicked.connect(self._solicitar_inicio)
         self.operation_controls.addWidget(self.botao_iniciar, 1)
 
-        self.botao_pausar_retomar = QPushButton("Ⅱ  Pausar / Retomar")
+        self.botao_home = QPushButton("Home")
+        self.botao_home.clicked.connect(self._confirmar_home)
+        self.operation_controls.addWidget(self.botao_home, 1)
+
+        self.botao_pausar_retomar = QPushButton("Pausar  (P)")
         self.botao_pausar_retomar.clicked.connect(self._solicitar_pausa_retomada)
         self.operation_controls.addWidget(self.botao_pausar_retomar, 1)
 
-        self.botao_home = QPushButton("⌂  Home")
-        self.botao_home.clicked.connect(self._confirmar_home)
-        self.operation_controls.addWidget(self.botao_home, 1)
+        self.botao_parar = QPushButton("Parar  (Espaço)")
+        self.botao_parar.setObjectName("danger")
+        self.botao_parar.clicked.connect(self._solicitar_parada)
+        self.operation_controls.addWidget(self.botao_parar, 1)
+        for botao in (self.botao_iniciar, self.botao_home, self.botao_pausar_retomar, self.botao_parar):
+            # Sem foco: Espaço nunca "clica" o botão focado em vez de parar.
+            botao.setFocusPolicy(Qt.NoFocus)
         box.addLayout(self.operation_controls)
         box.addWidget(label(
             "Os botões ainda não enviam comandos aos robôs físicos. Home pede confirmação antes de solicitar a ação.",
             "muted",
         ))
+
+        self.operation_info = label("Operação parada.", "badge")
+        self.operation_info.setProperty("nivel", "info")
+        box.addWidget(self.operation_info)
+
+        indicators = QGridLayout()
+        indicators.setHorizontalSpacing(8)
+        indicators.setVerticalSpacing(8)
+        self.indicator_values = {}
+        for col, (key, caption) in enumerate((
+            ("leader", "Leader"),
+            ("f_follower", "Força no follower"),
+            ("reflexao", "Reflexão de força"),
+            ("garra", "Garra"),
+        )):
+            tile = QFrame()
+            tile.setObjectName("metricTile")
+            tile_layout = QVBoxLayout(tile)
+            tile_layout.setContentsMargins(10, 8, 10, 8)
+            tile_layout.setSpacing(3)
+            tile_layout.addWidget(label(caption, "metricCaption"))
+            value = label("—", "metricValue")
+            tile_layout.addWidget(value)
+            self.indicator_values[key] = value
+            indicators.addWidget(tile, col // 4, col % 4)
+        box.addLayout(indicators)
         layout.addWidget(widget)
-        self.operation_info = label("Operação parada. Nenhum robô real é controlado.", "badge")
-        layout.addWidget(self.operation_info)
 
-        parameters_widget, parameters_box = card()
-        parameters_box.addWidget(label("Parâmetros da missão", "robotName"))
-        parameters_box.addWidget(label("Escala de movimento", "sectionTitle"))
-        self.scale_controls = QHBoxLayout()
-        self.scale_buttons = []
-        for value in [0.5, 1.0, 2.0]:
-            button = QPushButton(f'{str(value).replace(".", ",")}×')
-            button.clicked.connect(lambda checked=False, scale=value: self.change_scale(scale))
-            self.scale_controls.addWidget(button)
-            self.scale_buttons.append((value, button))
-        parameters_box.addLayout(self.scale_controls)
-        parameters_box.addWidget(label(
-            "Os valores são usados somente na simulação e não alteram os limites de segurança dos robôs.",
-            "muted",
-        ))
-        layout.addWidget(parameters_widget)
-        layout.addStretch()
-        self.change_scale(1.0)
+        # Destaque: o que o operador olha durante a manipulação.
+        self.camera_panels = []
+        self.camera_home = {}
+        self.destaque_row = QHBoxLayout()
+        self.destaque_row.setSpacing(16)
+        self._add_camera_panel("Câmera da garra", self.destaque_row, stretch=3)
+        self.destaque_row.addWidget(self._build_force_card(), 2)
+        layout.addLayout(self.destaque_row)
 
-    def make_monitoring(self):
-        layout = self.page(
-            "Monitoramento",
-            "Leituras, modelo 3D e câmeras em uma única tela",
+        # Monitoramento (telemetria, modelos 3D e webcam) fica na mesma tela.
+        self.build_monitoring(layout)
+
+        log_widget, log_box = card()
+        log_box.addWidget(label("Registro de eventos", "sectionTitle"))
+        self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("eventLog")
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(300)
+        self.log_view.setMinimumHeight(150)
+        self.log_view.setFocusPolicy(Qt.NoFocus)
+        log_box.addWidget(self.log_view)
+        layout.addWidget(log_widget)
+
+        # Atalhos de segurança valem em qualquer tela, inclusive na câmera em foco.
+        atalho_parar = QShortcut(QKeySequence(Qt.Key_Space), self)
+        atalho_parar.setContext(Qt.ApplicationShortcut)
+        atalho_parar.activated.connect(self._atalho_parar)
+        atalho_pausa = QShortcut(QKeySequence(Qt.Key_P), self)
+        atalho_pausa.setContext(Qt.ApplicationShortcut)
+        atalho_pausa.activated.connect(self._atalho_pausa)
+
+        self.operation_state = None
+        self.apply_operation_state("desconectado")
+
+    # --- Gráfico de força ----------------------------------------------------
+    JANELA_GRAFICO = 10.0  # s
+
+    def _build_force_card(self):
+        widget, box = card()
+        header = QHBoxLayout()
+        header.addWidget(label("Força de contato", "sectionTitle"), 1)
+        self.botao_recalibrar = QPushButton("Zerar e recalibrar")
+        self.botao_recalibrar.setFocusPolicy(Qt.NoFocus)
+        self.botao_recalibrar.setToolTip(
+            "Zera o sensor do leader e mede de novo o viés do follower, sem Home. "
+            "Não encoste nos robôs por ~2 s."
         )
+        self.botao_recalibrar.clicked.connect(self.recalibrar_solicitado.emit)
+        header.addWidget(self.botao_recalibrar)
+        box.addLayout(header)
 
+        self.force_samples = deque(maxlen=400)
+        pg.setConfigOptions(antialias=True)
+        self.force_plot_area = pg.GraphicsLayoutWidget()
+        self.force_plot_area.setBackground("#07170F")
+        self.force_plot_area.setMinimumHeight(240)
+        eixo = {"color": "#A0B5A5", "font-size": "11px"}
+
+        def grafico(linha, titulo, unidade):
+            plot = self.force_plot_area.addPlot(row=linha, col=0)
+            plot.setTitle(titulo, color="#CFE0D2", size="10pt")
+            plot.setLabel("left", unidade, **eixo)
+            plot.showGrid(x=True, y=True, alpha=0.15)
+            plot.setMouseEnabled(x=False, y=False)
+            plot.hideButtons()
+            plot.setXRange(-self.JANELA_GRAFICO, 0, padding=0)
+            for nome in ("left", "bottom"):
+                plot.getAxis(nome).setPen("#2A4A35")
+                plot.getAxis(nome).setTextPen("#A0B5A5")
+            return plot
+
+        self.plot_follower = grafico(0, "Estimada no follower (UR5)", "N")
+        self.curva_follower = self.plot_follower.plot(pen=pg.mkPen("#91EA32", width=2))
+        self.linha_zona_morta = pg.InfiniteLine(
+            angle=0, pen=pg.mkPen("#FFCF66", width=1, style=Qt.DashLine),
+            label="zona morta", labelOpts={"color": "#FFCF66", "position": 0.12, "anchors": [(0, 1), (0, 1)]},
+        )
+        self.plot_follower.addItem(self.linha_zona_morta)
+        self.plot_reflexao = grafico(1, "Refletida no leader (o que a mão sente)", "N")
+        self.plot_reflexao.setXLink(self.plot_follower)
+        self.plot_reflexao.setLabel("bottom", "s", **eixo)
+        self.curva_reflexao = self.plot_reflexao.plot(
+            pen=pg.mkPen("#FFCF66", width=2), fillLevel=0, brush=pg.mkBrush(255, 207, 102, 40)
+        )
+        box.addWidget(self.force_plot_area, 1)
+
+        self.force_hint = label("A força aparece depois do Home e da calibração.", "muted")
+        box.addWidget(self.force_hint)
+        self._aplicar_escala_grafico()
+        return widget
+
+    def _aplicar_escala_grafico(self):
+        zona = self.config["zona_morta_reflexao"]
+        self.linha_zona_morta.setPos(zona)
+        self.plot_follower.setYRange(0, max(60.0, zona * 2.5), padding=0)
+        self.plot_reflexao.setYRange(0, max(1.0, self.config["fmax_reflexao"]), padding=0.05)
+
+    def add_force_sample(self, t, f_follower, f_reflexao):
+        self.force_samples.append((t, f_follower, f_reflexao))
+
+    def clear_force_samples(self):
+        self.force_samples.clear()
+        self.curva_follower.setData([], [])
+        self.curva_reflexao.setData([], [])
+        self.force_hint.show()
+        self._aplicar_escala_grafico()
+
+    def refresh_force_plot(self):
+        if not self.force_samples or not self.force_plot_area.isVisible():
+            return
+        self.force_hint.hide()
+        agora = self.force_samples[-1][0]
+        xs = [t - agora for t, _, _ in self.force_samples if agora - t <= self.JANELA_GRAFICO]
+        n = len(xs)
+        dados = list(self.force_samples)[-n:]
+        self.curva_follower.setData(xs, [f for _, f, _ in dados])
+        self.curva_reflexao.setData(xs, [r for _, _, r in dados])
+        # Contato forte: amplia a escala sem perder a linha da zona morta.
+        pico = max(f for _, f, _ in dados)
+        topo = max(60.0, self.config["zona_morta_reflexao"] * 2.5, pico * 1.15)
+        self.plot_follower.setYRange(0, topo, padding=0)
+
+    # --- Estado da operação --------------------------------------------------
+    STATE_TEXT = {
+        "desconectado": ("Desconectado", "neutro"),
+        "conectando": ("Conectando", "aviso"),
+        "conectado": ("Conectado", "info"),
+        "home": ("Indo para Home", "aviso"),
+        "acompanhando": ("Acompanhando", "ok"),
+        "pausado": ("Pausado", "aviso"),
+        "parando": ("Parando", "aviso"),
+        "erro": ("Erro", "erro"),
+    }
+
+    def apply_operation_state(self, state):
+        """Habilita só os botões que fazem sentido no estado atual."""
+        self.operation_state = state
+        texto, nivel = self.STATE_TEXT.get(state, (state, "neutro"))
+        self.state_chip.setText(texto.upper())
+        self._set_level(self.state_chip, nivel)
+
+        desligado = state in ("desconectado", "erro")
+        self.botao_iniciar.setEnabled(desligado)
+        self.botao_home.setEnabled(state in ("conectado", "acompanhando", "pausado"))
+        self.botao_pausar_retomar.setEnabled(state in ("acompanhando", "pausado"))
+        self.botao_pausar_retomar.setText("Retomar  (P)" if state == "pausado" else "Pausar  (P)")
+        self.botao_parar.setEnabled(not desligado and state != "parando")
+        self.botao_recalibrar.setEnabled(state == "acompanhando")
+        if state in ("conectando", "home"):
+            self.clear_force_samples()
+        # IPs só podem mudar com os robôs desconectados.
+        self.ur3e_ip.setEnabled(desligado)
+        self.ur5e_ip.setEnabled(desligado)
+        # Parâmetros também só mudam com os robôs desconectados.
+        for nome in ("settings_panel", "botao_salvar_config", "botao_padroes_config"):
+            widget = getattr(self, nome, None)
+            if widget is not None:
+                widget.setEnabled(desligado)
+        if hasattr(self, "settings_status"):
+            self.settings_status.setText(
+                "" if desligado else "Pressione Parar para alterar os parâmetros."
+            )
+        if desligado:
+            self.set_indicators({})  # sem controle ativo, nada a indicar
+        self.summary.setText(texto)
+        for item in self.status_labels:
+            item.setText(f"Operação: {texto.lower()}")
+
+    def set_message(self, text, nivel="info"):
+        self.operation_info.setText(text)
+        self._set_level(self.operation_info, nivel)
+
+    def set_indicators(self, info):
+        f = info.get("f_follower")
+        valores = {
+            "leader": info.get("leader", "—"),
+            "f_follower": "—" if f is None else f"{f:.0f} N",
+            "reflexao": info.get("reflexao", "—"),
+            "garra": info.get("garra", "—"),
+        }
+        for key, value in valores.items():
+            self.indicator_values[key].setText(str(value).capitalize() if key != "f_follower" else value)
+
+    @staticmethod
+    def _set_level(widget, nivel):
+        widget.setProperty("nivel", nivel)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    def _atalho_parar(self):
+        if self.botao_parar.isEnabled():
+            self._solicitar_parada()
+
+    def _atalho_pausa(self):
+        if self.botao_pausar_retomar.isEnabled():
+            self._solicitar_pausa_retomada()
+
+    def build_monitoring(self, layout):
+        """Monta telemetria, modelos 3D e câmeras dentro do layout da Operação."""
         self.monitor_tabs = QTabWidget()
         readings_tab = QWidget()
         readings_layout = QVBoxLayout(readings_tab)
@@ -417,38 +651,22 @@ class AegisApp(QWidget):
         connection_card, connection_layout = card()
         connection_layout.addWidget(label("Fonte das leituras", "sectionTitle"))
         connection_layout.addWidget(label(
-            "Conecte em modo somente leitura para exibir medidas dos robôs. Nenhum comando de movimento é enviado.",
-            "muted",
-        ))
-        connection_layout.addWidget(label(
-            "Os IPs iniciais vêm do ur_rtde.py do projeto; confirme com Isma antes de conectar.",
+            "As medidas aparecem ao pressionar Iniciar. Os IPs só podem ser alterados com os robôs desconectados.",
             "muted",
         ))
         address_row = QHBoxLayout()
-        self.ur3e_ip = QLineEdit("10.104.11.99")
+        self.ur3e_ip = QLineEdit(self.config["ip_leader"])
         self.ur3e_ip.setPlaceholderText("IP do UR3e Leader")
-        self.ur5e_ip = QLineEdit("10.104.11.71")
-        self.ur5e_ip.setPlaceholderText("IP do UR5e Follower")
+        self.ur5e_ip = QLineEdit(self.config["ip_follower"])
+        self.ur5e_ip.setPlaceholderText("IP do UR5 Follower")
         address_row.addWidget(label("UR3e Leader"))
         address_row.addWidget(self.ur3e_ip, 1)
-        address_row.addWidget(label("UR5e Follower"))
+        address_row.addWidget(label("UR5 Follower"))
         address_row.addWidget(self.ur5e_ip, 1)
         connection_layout.addLayout(address_row)
 
         action_row = QHBoxLayout()
-        self.connect_button = QPushButton("Conectar para ler medidas")
-        self.connect_button.setObjectName("primary")
-        self.connect_button.clicked.connect(self.connect_telemetry)
-        self.demo_button = QPushButton("Testar demo 3D")
-        self.demo_button.setObjectName("demo")
-        self.demo_button.clicked.connect(self.start_demo)
-        self.disconnect_button = QPushButton("Desconectar")
-        self.disconnect_button.setEnabled(False)
-        self.disconnect_button.clicked.connect(self.disconnect_telemetry)
-        action_row.addWidget(self.connect_button)
-        action_row.addWidget(self.demo_button)
-        action_row.addWidget(self.disconnect_button)
-        self.telemetry_status = label("Desconectado • exibindo dados simulados", "badge")
+        self.telemetry_status = label("Desconectado • pressione Iniciar", "badge")
         action_row.addWidget(self.telemetry_status, 1)
         connection_layout.addLayout(action_row)
         readings_layout.addWidget(connection_card)
@@ -459,7 +677,7 @@ class AegisApp(QWidget):
         self.monitor_row.addWidget(self.monitor_robot_card("UR5e", "FOLLOWER"), 1)
         readings_layout.addLayout(self.monitor_row)
         readings_layout.addWidget(label(
-            "Com RTDE conectado, as leituras são reais e somente de leitura. Sem conexão, os valores são simulados.",
+            "As leituras vêm dos robôs via RTDE, somente leitura.",
             "muted",
         ))
         readings_layout.addStretch()
@@ -477,7 +695,7 @@ class AegisApp(QWidget):
         self.view_splitter = QSplitter(Qt.Vertical)
         self.view_splitter.setChildrenCollapsible(False)
         self.visualization_card, visualization_layout = card()
-        visualization_layout.addWidget(label("Modelos UR3e e UR5e", "sectionTitle"))
+        visualization_layout.addWidget(label("Modelos UR3e e UR5", "sectionTitle"))
         self.visual_row = QHBoxLayout()
         self.visual_row.setSpacing(14)
         for robot_name, role in (("UR3e", "LEADER"), ("UR5e", "FOLLOWER")):
@@ -486,7 +704,7 @@ class AegisApp(QWidget):
             panel_layout = QVBoxLayout(panel)
             panel_layout.setContentsMargins(10, 9, 10, 8)
             panel_layout.setSpacing(4)
-            panel_layout.addWidget(label(f"{robot_name}  ·  {role}", "sectionTitle"))
+            panel_layout.addWidget(label(f"{nome_exibido(robot_name)}  ·  {role}", "sectionTitle"))
             view = RobotArmView(robot_name)
             self.robot_views[robot_name] = view
             self.robot_panels[robot_name] = panel
@@ -495,16 +713,12 @@ class AegisApp(QWidget):
         visualization_layout.addLayout(self.visual_row)
         self.view_splitter.addWidget(self.visualization_card)
 
+        # A câmera da garra fica em destaque no topo da Operação; aqui só a webcam.
         self.cameras_card, cameras_layout = card()
-        cameras_layout.addWidget(label("Câmeras USB", "sectionTitle"))
+        cameras_layout.addWidget(label("Webcam", "sectionTitle"))
         self.camera_row = QHBoxLayout()
         self.camera_row.setSpacing(12)
-        self.camera_panels = []
-        for title in ("Webcam", "Câmera da garra"):
-            camera_panel = CameraPanel(title)
-            camera_panel.expandRequested.connect(self.toggle_camera_expansion)
-            self.camera_panels.append(camera_panel)
-            self.camera_row.addWidget(camera_panel, 1)
+        self._add_camera_panel("Webcam", self.camera_row)
         cameras_layout.addLayout(self.camera_row)
         self.view_splitter.addWidget(self.cameras_card)
         self.view_splitter.setStretchFactor(0, 3)
@@ -512,11 +726,22 @@ class AegisApp(QWidget):
         visual_layout.addWidget(self.view_splitter, 1)
 
         self.monitor_tabs.addTab(readings_tab, "Telemetria")
-        self.monitor_tabs.addTab(visual_tab, "Câmeras e visualização 3D")
+        self.monitor_tabs.addTab(visual_tab, "Modelos 3D e webcam")
         layout.addWidget(self.monitor_tabs, 1)
         layout.addStretch()
         self.refresh_monitor()
         self.refresh_robot_views()
+
+    def _add_camera_panel(self, title, row, index=-1, stretch=1):
+        """Cria um painel de câmera e lembra onde ele mora (para voltar da tela cheia)."""
+        camera_panel = CameraPanel(title)
+        camera_panel.expandRequested.connect(self.toggle_camera_expansion)
+        self.camera_panels.append(camera_panel)
+        if index < 0:
+            index = row.count()
+        row.insertWidget(index, camera_panel, stretch)
+        self.camera_home[camera_panel] = (row, index, stretch)
+        return camera_panel
 
     def toggle_camera_expansion(self, selected_panel):
         """Abre a câmera em tela cheia ou alterna qual câmera fica principal."""
@@ -536,8 +761,8 @@ class AegisApp(QWidget):
         self.expanded_camera = selected_panel
         other_panel = next(panel for panel in self.camera_panels if panel is not selected_panel)
 
-        self.camera_row.removeWidget(selected_panel)
-        self.camera_row.removeWidget(other_panel)
+        for panel in (selected_panel, other_panel):
+            self.camera_home[panel][0].removeWidget(panel)
         selected_panel.setParent(None)
         other_panel.setParent(None)
         selected_panel.set_focus_mode("main")
@@ -558,7 +783,7 @@ class AegisApp(QWidget):
             mini_view = RobotArmView(robot_name, parent=panel, compact=True)
             self.focus_robot_views[robot_name] = mini_view
             panel_layout.addWidget(mini_view)
-            robot_tabs.addTab(panel, robot_name)
+            robot_tabs.addTab(panel, nome_exibido(robot_name))
         self._focus_robot_tabs = robot_tabs
 
         self.showFullScreen()
@@ -589,12 +814,12 @@ class AegisApp(QWidget):
         main_panel = self.focus_overlay.take_main_widget()
         pip_camera = self.focus_overlay.take_camera_pip()
         robot_tabs = self.focus_overlay.take_robot_pip()
-        if main_panel is not None:
-            main_panel.restore_normal_mode()
-            self.camera_row.addWidget(main_panel, 1)
-        if pip_camera is not None:
-            pip_camera.restore_normal_mode()
-            self.camera_row.addWidget(pip_camera, 1)
+        # Cada câmera volta para o seu lugar (destaque ou aba), na mesma posição.
+        voltar = [p for p in (main_panel, pip_camera) if p is not None]
+        for panel in sorted(voltar, key=lambda p: self.camera_home[p][1]):
+            panel.restore_normal_mode()
+            row, index, stretch = self.camera_home[panel]
+            row.insertWidget(min(index, row.count()), panel, stretch)
         if robot_tabs is not None:
             self.focus_robot_views.clear()
             robot_tabs.deleteLater()
@@ -646,10 +871,10 @@ class AegisApp(QWidget):
     def monitor_robot_card(self, name, role):
         widget, layout = card()
         header = QHBoxLayout()
-        header.addWidget(label(name, "robotName"), 1)
+        header.addWidget(label(nome_exibido(name), "robotName"), 1)
         header.addWidget(label(role, "roleBadge"))
         layout.addLayout(header)
-        source_label = label("Dados simulados • modo demonstração", "muted")
+        source_label = label("Sem leitura • pressione Iniciar", "muted")
         self.source_labels.append(source_label)
         layout.addWidget(source_label)
 
@@ -672,133 +897,178 @@ class AegisApp(QWidget):
         return widget
 
     def make_settings(self):
-        layout = self.page("Configurações", "Informações gerais do protótipo")
-        widget, box = card()
-        box.addWidget(label("Conexão dos robôs", "robotName"))
-        box.addWidget(label("As leituras RTDE são configuradas na tela Monitoramento."))
-        box.addWidget(label("A interface usa somente RTDEReceive para telemetria; os botões de operação continuam simulados.", "muted"))
-        layout.addWidget(widget)
+        layout = self.page(
+            "Configurações",
+            "Parâmetros do controle. Valem a partir do próximo Iniciar e ficam salvos neste computador.",
+        )
+        self.settings_widgets = {}
+        self.settings_panel = QWidget()
+        panel_layout = QVBoxLayout(self.settings_panel)
+        panel_layout.setContentsMargins(0, 0, 0, 0)
+        panel_layout.setSpacing(18)
+
+        def numero(chave, sufixo, casas, passo, ajuda):
+            lo, hi = aegis_config.LIMITES[chave]
+            campo = QDoubleSpinBox()
+            campo.setRange(lo, hi)
+            campo.setDecimals(casas)
+            campo.setSingleStep(passo)
+            if sufixo:
+                campo.setSuffix(f" {sufixo}")
+            campo.setToolTip(ajuda)
+            self.settings_widgets[chave] = campo
+            return campo
+
+        def secao(titulo, descricao, linhas):
+            widget, box = card()
+            box.addWidget(label(titulo, "robotName"))
+            box.addWidget(label(descricao, "muted"))
+            form = QFormLayout()
+            form.setHorizontalSpacing(18)
+            form.setVerticalSpacing(10)
+            form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+            for texto, campo, ajuda in linhas:
+                linha = QHBoxLayout()
+                linha.setSpacing(16)
+                # Largura fixa: campos alinhados em todas as seções.
+                campo.setFixedWidth(260 if isinstance(campo, QComboBox) else 150)
+                linha.addWidget(campo)
+                linha.addWidget(label(ajuda, "muted"), 1)
+                nome = QLabel(texto)
+                nome.setFixedWidth(130)
+                form.addRow(nome, linha)
+            box.addLayout(form)
+            panel_layout.addWidget(widget)
+
+        self.porta_garra = QComboBox()
+        self.porta_garra.addItem("Automática (câmera do punho)", "auto")
+        for porta in aegis_config.portas_seriais():
+            self.porta_garra.addItem(porta, porta)
+        self.settings_widgets["porta_garra"] = self.porta_garra
+        secao("Garra", "Porta serial da garra Robotiq (passa pela câmera do punho).", [
+            ("Porta", self.porta_garra, "Use Automática, a menos que a garra não seja encontrada."),
+        ])
+
+        secao("Leader", "Como o UR3e responde à mão do operador.", [
+            ("Amortecimento", numero("amortecimento", "", 3, 0.005, ""),
+             "Maior: para mais rápido ao soltar. Menor: desliza mais."),
+            ("Ganho de força", numero("ganho_forca", "", 2, 0.1, ""),
+             "Maior: responde mais rápido ao empurrão (acima de 1 pode oscilar)."),
+            ("Força para guiar", numero("f_entra_force", "N", 1, 0.1, ""),
+             "Acima disso o leader sai do teach mode e passa a seguir a mão."),
+            ("Força para soltar", numero("f_sai_force", "N", 1, 0.1, ""),
+             "Abaixo disso o leader volta ao teach mode (parado). Fica abaixo da força para guiar."),
+        ])
+
+        self.reflexao_ativa = QCheckBox("Ativada")
+        self.settings_widgets["reflexao"] = self.reflexao_ativa
+        secao("Reflexão de força", "Contato no follower (UR5) sentido na mão, no leader.", [
+            ("Reflexão", self.reflexao_ativa, ""),
+            ("Ganho", numero("k_reflexao", "", 2, 0.01, ""),
+             "N aplicados no leader para cada N estimado no follower."),
+            ("Zona morta", numero("zona_morta_reflexao", "N", 0, 5, ""),
+             "Forças menores são ruído da estimativa do UR5 e são ignoradas."),
+            ("Força máxima", numero("fmax_reflexao", "N", 1, 0.5, ""),
+             "Limite da força aplicada no leader."),
+            ("Esquecer contato", numero("tau_vies_parado", "s", 1, 0.5, ""),
+             "0 = desligado (recomendado). Com valor, um contato mantido com o follower "
+             "parado some da mão nesse tempo, mas surge um empurrão contrário ao soltar."),
+        ])
+        layout.addWidget(self.settings_panel)
+
+        actions = QHBoxLayout()
+        self.botao_salvar_config = QPushButton("Salvar")
+        self.botao_salvar_config.setObjectName("primary")
+        self.botao_salvar_config.clicked.connect(self.salvar_configuracoes)
+        self.botao_padroes_config = QPushButton("Restaurar padrões")
+        self.botao_padroes_config.clicked.connect(self.restaurar_configuracoes)
+        actions.addWidget(self.botao_salvar_config)
+        actions.addWidget(self.botao_padroes_config)
+        self.settings_status = label("", "muted")
+        actions.addWidget(self.settings_status, 1)
+        layout.addLayout(actions)
         layout.addStretch()
+        self._mostrar_configuracoes(self.config)
+
+    def _mostrar_configuracoes(self, cfg):
+        for chave, campo in self.settings_widgets.items():
+            valor = cfg[chave]
+            if isinstance(campo, QDoubleSpinBox):
+                campo.setValue(valor)
+            elif isinstance(campo, QCheckBox):
+                campo.setChecked(bool(valor))
+            elif isinstance(campo, QComboBox):
+                indice = campo.findData(valor)
+                if indice < 0:  # porta salva que não está conectada agora
+                    campo.addItem(f"{valor} (não encontrada)", valor)
+                    indice = campo.count() - 1
+                campo.setCurrentIndex(indice)
+
+    def _ler_configuracoes(self):
+        cfg = dict(self.config)
+        for chave, campo in self.settings_widgets.items():
+            if isinstance(campo, QDoubleSpinBox):
+                cfg[chave] = campo.value()
+            elif isinstance(campo, QCheckBox):
+                cfg[chave] = campo.isChecked()
+            elif isinstance(campo, QComboBox):
+                cfg[chave] = campo.currentData()
+        cfg["ip_leader"] = self.ur3e_ip.text().strip()
+        cfg["ip_follower"] = self.ur5e_ip.text().strip()
+        return cfg
+
+    def salvar_configuracoes(self):
+        try:
+            self.config = aegis_config.salvar(self._ler_configuracoes())
+        except OSError as error:
+            self.settings_status.setText(f"Não foi possível salvar: {error}")
+            return
+        self._mostrar_configuracoes(self.config)
+        self._aplicar_escala_grafico()
+        self.settings_status.setText(f"Salvo às {time.strftime('%H:%M:%S')}. Vale a partir do próximo Iniciar.")
+        self.add_log("Configurações salvas.")
+
+    def restaurar_configuracoes(self):
+        padroes = dict(aegis_config.PADROES)
+        padroes["ip_leader"] = self.ur3e_ip.text().strip()
+        padroes["ip_follower"] = self.ur5e_ip.text().strip()
+        self._mostrar_configuracoes(padroes)
+        self.settings_status.setText("Valores padrão carregados. Pressione Salvar para manter.")
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
         for page_index, button in enumerate(self.nav):
             button.setChecked(page_index == index)
 
-    def change_scale(self, value):
-        self.scale = value
-        for scale, button in self.scale_buttons:
-            button.setObjectName("selected" if scale == value else "")
-            button.style().unpolish(button)
-            button.style().polish(button)
-        self.update_summary()
-
-    def update_summary(self):
-        if hasattr(self, "summary_params"):
-            scale = str(self.scale).replace(".", ",")
-            self.summary_params.setText(f"Escala de movimento: {scale}×")
-
     def _solicitar_inicio(self):
-        """Emite o evento de interface e atualiza a demonstração local."""
+        """Emite o evento de interface e conecta a telemetria."""
         self.iniciar_solicitado.emit()
-        self.start()
+        self.connect_telemetry()
 
     def _solicitar_pausa_retomada(self):
-        """Emite o evento de interface e alterna a demonstração local."""
         self.pausar_retomar_solicitado.emit()
-        self.pause()
+
+    def _solicitar_parada(self):
+        self.parar_solicitado.emit()
 
     def _confirmar_home(self):
         resposta = QMessageBox.question(
             self,
             "Confirmar Home",
-            "Deseja solicitar o retorno à posição Home?\n\n"
-            "Nesta versão, a ação atualiza somente a demonstração; "
-            "nenhum comando é enviado aos robôs físicos.",
+            "Deseja solicitar o retorno à posição Home?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if resposta == QMessageBox.Yes:
             self.home_solicitado.emit()
-            self.move_simulated_home()
 
-    def start(self):
-        if self.telemetry_source is not None:
-            self.operation_info.setText(
-                "RTDE conectado somente para leitura. Este botão não movimenta o robô."
-            )
-            return
-        self.running = True
-        self.paused = False
-        self.set_state("Simulação em andamento")
-        self.add_log("Simulação iniciada")
-
-    def start_demo(self):
-        """Inicia a animação simulada sem tentar abrir comunicação com robôs."""
-        if self.telemetry_source is not None:
-            self.disconnect_telemetry("Demonstração ativa • sem conexão com robôs")
-        self.t = 0.0
-        self.running = True
-        self.paused = False
-        self.gripper_position = 255
-        self.update_simulation()
-        self.set_state("Demonstração em andamento")
-        self.telemetry_status.setText("Demonstração ativa • dados simulados • sem robôs")
-        for source_label in self.source_labels:
-            source_label.setText("Demonstração • dados simulados")
-        for status_label in self.status_labels:
-            status_label.setText("Movimento: simulado")
-        self.add_log("Modo demonstração iniciado; nenhum robô foi conectado")
-
-    def pause(self):
-        if self.telemetry_source is not None:
-            self.operation_info.setText(
-                "Pausar simulação não interrompe as leituras RTDE nem envia comandos ao robô."
-            )
-            return
-        if not self.running:
-            return
-        self.paused = not self.paused
-        state = "Simulação pausada" if self.paused else "Simulação em andamento"
-        self.set_state(state)
-        self.add_log("Simulação pausada" if self.paused else "Simulação retomada")
-
-    def move_simulated_home(self):
-        """Retorna a postura da demonstração à pose inicial definida na UI."""
-        if self.telemetry_source is not None:
-            self.operation_info.setText(
-                "A conexão atual é somente de leitura. Home físico ainda não está integrado."
-            )
-            self.add_log("Home solicitado, mas não enviado: conexão RTDE é somente leitura")
-            return
-
-        self.running = False
-        self.paused = False
-        self.t = 0.0
-        home_angles = [0.0, -90.0, 0.0, -90.0, 0.0, 0.0]
-        for name in ("UR3e", "UR5e"):
-            self.joint_angles[name] = list(home_angles)
-        self.positions["UR3e"] = [180.0, -120.0, 250.0, 0.0, 3.142, 0.0]
-        self.positions["UR5e"] = [350.0, -180.0, 400.0, 0.0, 3.142, 0.0]
-        self.wrenches = {
-            "UR3e": [0.0] * 6,
-            "UR5e": [0.0] * 6,
-        }
-        self.set_state("Pose Home simulada")
-        self.refresh_values()
-        self.refresh_monitor()
-        self.refresh_robot_views()
-        self.add_log("Demonstração retornou à pose Home")
-
-    def set_state(self, state):
-        self.operation_info.setText(f"{state}. Nenhum robô real é controlado.")
-        self.summary.setText(state)
-        for item in self.status_labels:
-            item.setText("Movimento: simulado" if self.running and not self.paused else "Movimento: parado")
-
-    def add_log(self, text):
+    def add_log(self, text, nivel="info"):
         self.log_entries.append(text)
         self.log_entries = self.log_entries[-100:]
+        log_view = getattr(self, "log_view", None)
+        if log_view is not None:
+            marca = {"aviso": "AVISO  ", "erro": "ERRO   "}.get(nivel, "")
+            log_view.appendPlainText(f"{time.strftime('%H:%M:%S')}  {marca}{text}")
 
     def tick(self):
         if self.telemetry_source is not None:
@@ -808,11 +1078,10 @@ class AegisApp(QWidget):
                 self.disconnect_telemetry(
                     f"Falha na leitura RTDE: {str(error)[:70]}"
                 )
-        elif self.running and not self.paused:
-            self.update_simulation()
         self.refresh_values()
         self.refresh_monitor()
         self.refresh_robot_views()
+        self.refresh_force_plot()
 
     def connect_telemetry(self):
         """Conecta aos dois robôs apenas para receber dados, sem comandos."""
@@ -826,7 +1095,6 @@ class AegisApp(QWidget):
             self.telemetry_status.setText("Informe os dois endereços IP")
             return
 
-        self.connect_button.setEnabled(False)
         self.telemetry_status.setText("Conectando para leitura...")
         QApplication.processEvents()
         source = None
@@ -840,8 +1108,8 @@ class AegisApp(QWidget):
             source.connect()
             source.read()  # valida a leitura inicial antes de mudar o estado da UI
             self.set_telemetry_source(source)
-            self.disconnect_button.setEnabled(True)
             self.telemetry_status.setText("Conectado • telemetria real, somente leitura")
+            self._set_level(self.telemetry_status, "info")
             for source_label in self.source_labels:
                 source_label.setText("RTDE • leitura real, somente leitura")
             for status_label in self.status_labels:
@@ -850,36 +1118,20 @@ class AegisApp(QWidget):
         except Exception as error:
             if source is not None:
                 source.close()
-            self.connect_button.setEnabled(True)
             self.telemetry_status.setText(f"Não conectou: {str(error)[:75]}")
+            self._set_level(self.telemetry_status, "erro")
             self.add_log("Falha ao conectar telemetria RTDE")
 
-    def disconnect_telemetry(self, status="Desconectado • exibindo dados simulados"):
+    def disconnect_telemetry(self, status="Desconectado • pressione Iniciar"):
+        """Fecha a leitura (usado quando a leitura RTDE falha)."""
         source, self.telemetry_source = self.telemetry_source, None
+        self.telemetry_status.setText(status)
+        self._set_level(self.telemetry_status, "info")
+        for source_label in self.source_labels:
+            source_label.setText("Sem leitura • pressione Iniciar")
         if source is not None:
             source.close()
-        if hasattr(self, "connect_button"):
-            self.connect_button.setEnabled(True)
-            self.disconnect_button.setEnabled(False)
-            self.telemetry_status.setText(status)
-            for source_label in self.source_labels:
-                source_label.setText("Dados simulados • modo demonstração")
-            for status_label in self.status_labels:
-                status_label.setText("Movimento: parado")
-        self.add_log("Telemetria RTDE desconectada")
-
-    def update_simulation(self):
-        self.t += 0.1
-        dx = 35 * math.sin(self.t * 0.7)
-        dy = 25 * math.cos(self.t * 0.5)
-        dz = 18 * math.sin(self.t * 0.4)
-        self.positions["UR3e"][:3] = [180 + dx, -120 + dy, 250 + dz]
-        self.positions["UR5e"][:3] = [
-            350 + self.scale * dx,
-            -180 + self.scale * dy,
-            400 + self.scale * dz,
-        ]
-        self.update_simulated_feedback()
+            self.add_log("Telemetria RTDE desconectada")
 
     def update_from_telemetry(self):
         """Atualiza a interface com uma fonte RTDE somente de leitura."""
@@ -902,42 +1154,22 @@ class AegisApp(QWidget):
             camera_panel.stop_camera()
         super().closeEvent(event)
 
-    def update_simulated_feedback(self):
-        t = self.t
-        self.joint_angles["UR3e"] = [
-            12 * math.sin(t * 0.35),
-            -90 + 8 * math.sin(t * 0.55),
-            10 * math.cos(t * 0.45),
-            -90 + 5 * math.sin(t * 0.30),
-            4 * math.cos(t * 0.40),
-            8 * math.sin(t * 0.25),
-        ]
-        self.joint_angles["UR5e"] = [
-            8 * math.sin(t * 0.32),
-            -90 + 6 * math.sin(t * 0.50),
-            8 * math.cos(t * 0.42),
-            -90 + 4 * math.sin(t * 0.28),
-            3 * math.cos(t * 0.36),
-            6 * math.sin(t * 0.22),
-        ]
-        for robot, factor in (("UR3e", 1.0), ("UR5e", 0.7)):
-            self.wrenches[robot] = [
-                factor * 3.0 * math.sin(t * 0.7),
-                factor * 2.0 * math.cos(t * 0.5),
-                factor * 4.0 * math.sin(t * 0.4),
-                factor * 0.25 * math.sin(t * 0.6),
-                factor * 0.20 * math.cos(t * 0.45),
-                factor * 0.30 * math.sin(t * 0.35),
-            ]
-
     def refresh_values(self):
+        real = self.telemetry_source is not None
         for name, position in self.positions.items():
             for index, value in enumerate(position):
-                formatted = f"{value:.1f}" if index < 3 else f"{value:.3f}"
+                if not real:
+                    formatted = "—"  # sem leitura: nunca mostrar números de exemplo
+                else:
+                    formatted = f"{value:.1f}" if index < 3 else f"{value:.3f}"
                 self.values[(name, index)].setText(formatted)
 
     def refresh_monitor(self):
         if not self.monitor_values:
+            return
+        if self.telemetry_source is None:
+            for value_label in self.monitor_values.values():
+                value_label.setText("—")
             return
         for name in self.positions:
             for index, value in enumerate(self.joint_angles[name]):
@@ -971,18 +1203,36 @@ class AegisApp(QWidget):
             self.focus_overlay.raise_()
         if hasattr(self, "robot_row"):
             narrow = self.width() < 930
-            direction = QVBoxLayout.TopToBottom if narrow else QHBoxLayout.LeftToRight
-            self.robot_row.setDirection(direction)
-            self.monitor_row.setDirection(direction)
-            if hasattr(self, "visual_row"):
-                self.visual_row.setDirection(direction)
-            if hasattr(self, "camera_row"):
-                self.camera_row.setDirection(direction)
-            if hasattr(self, "operation_controls"):
-                self.operation_controls.setDirection(direction)
-            if hasattr(self, "scale_controls"):
-                self.scale_controls.setDirection(direction)
             self.sidebar.setFixedWidth(170 if narrow else 222)
+            # Largura útil da página (janela menos barra lateral e margens).
+            content = self.width() - self.sidebar.width() - 70
+
+            def empilhar(row, largura_minima):
+                vertical = content < largura_minima
+                direcao = QVBoxLayout.TopToBottom if vertical else QHBoxLayout.LeftToRight
+                if row.direction() == direcao:
+                    return
+                row.setDirection(direcao)
+                # Recalcula o tamanho mínimo do card e de todos os pais
+                # (abas, divisória, página), senão a rolagem horizontal fica.
+                dono = row.parentWidget()
+                while dono is not None and dono is not self:
+                    if dono.layout() is not None:
+                        dono.layout().invalidate()
+                    dono.updateGeometry()
+                    dono = dono.parentWidget()
+
+            # Cada linha empilha quando seus itens lado a lado não cabem mais.
+            empilhar(self.robot_row, 760)
+            empilhar(self.monitor_row, 760)
+            if hasattr(self, "visual_row"):
+                empilhar(self.visual_row, 720)
+            if hasattr(self, "camera_row"):
+                empilhar(self.camera_row, 980)
+            if hasattr(self, "destaque_row"):
+                empilhar(self.destaque_row, 900)
+            if hasattr(self, "operation_controls"):
+                empilhar(self.operation_controls, 560)
 
 
 if __name__ == "__main__":

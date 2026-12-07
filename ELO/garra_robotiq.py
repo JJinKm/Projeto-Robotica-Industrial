@@ -22,6 +22,12 @@ POS_ABERTA = 100
 POS_FECHADA = 250
 
 
+def posicao_aberta(abertura_pct: float) -> int:
+    """Abertura em % do curso (100 = toda aberta) para a posição Robotiq (0 = aberta, 255 = fechada)."""
+    pct = min(max(float(abertura_pct), 0.0), 100.0)
+    return round(255 * (1 - pct / 100))
+
+
 def detectar_porta() -> str:
     """Acha a COM da câmera do punho; usa PORTA_PADRAO se não achar."""
     for p in list_ports.comports():
@@ -33,6 +39,7 @@ def detectar_porta() -> str:
 class Garra:
     def __init__(self, porta: str | None = None, escravo: int = 9):
         self.porta = porta or detectar_porta()
+        self.pos_aberta = POS_ABERTA
         self.inst = minimalmodbus.Instrument(self.porta, escravo, mode=minimalmodbus.MODE_RTU)
         s = self.inst.serial
         s.baudrate = 115200
@@ -119,7 +126,7 @@ class Garra:
         if apertado == self.fechada:
             return None
         self.fechada = apertado
-        ok = self.mover(POS_FECHADA if apertado else POS_ABERTA)
+        ok = self.mover(POS_FECHADA if apertado else self.pos_aberta)
         acao = "fechando" if apertado else "abrindo"
         return f"Garra {acao}." if ok else f"Aviso: garra não confirmou o comando ({acao})."
 

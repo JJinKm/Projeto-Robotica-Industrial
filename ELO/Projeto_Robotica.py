@@ -30,6 +30,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+# Configurações que podem mudar com os robôs conectados (valem na hora).
+AJUSTE_AO_VIVO = {"abertura_garra"}
+
 try:
     from . import aegis_config
     from .robot_view import RobotArmView
@@ -597,14 +600,18 @@ class AegisApp(QWidget):
         # IPs só podem mudar com os robôs desconectados.
         self.ur3e_ip.setEnabled(desligado)
         self.ur5e_ip.setEnabled(desligado)
-        # Parâmetros também só mudam com os robôs desconectados.
-        for nome in ("settings_panel", "botao_salvar_config", "botao_padroes_config"):
+        # Parâmetros só mudam com os robôs desconectados, menos a abertura
+        # da garra, que se ajusta na hora vendo a garra.
+        for chave, campo in getattr(self, "settings_widgets", {}).items():
+            campo.setEnabled(desligado or chave in AJUSTE_AO_VIVO)
+        for nome in ("botao_salvar_config", "botao_padroes_config"):
             widget = getattr(self, nome, None)
             if widget is not None:
                 widget.setEnabled(desligado)
         if hasattr(self, "settings_status"):
             self.settings_status.setText(
-                "" if desligado else "Pressione Parar para alterar os parâmetros."
+                "" if desligado else
+                "Pressione Parar para alterar os parâmetros. A abertura da garra muda na hora."
             )
         if desligado:
             self.set_indicators({})  # sem controle ativo, nada a indicar
@@ -950,8 +957,10 @@ class AegisApp(QWidget):
         for porta in aegis_config.portas_seriais():
             self.porta_garra.addItem(porta, porta)
         self.settings_widgets["porta_garra"] = self.porta_garra
-        secao("Garra", "Porta serial da garra Robotiq (passa pela câmera do punho).", [
+        secao("Garra", "Porta serial e abertura da garra Robotiq (passa pela câmera do punho).", [
             ("Porta", self.porta_garra, "Use Automática, a menos que a garra não seja encontrada."),
+            ("Abertura", numero("abertura_garra", "%", 0, 5, ""),
+             "Quanto a garra abre ao soltar o botão. 100 %: totalmente aberta."),
         ])
 
         secao("Leader", "Como o UR3e responde à mão do operador.", [

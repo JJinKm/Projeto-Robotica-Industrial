@@ -15,6 +15,7 @@ PADROES = {
     "ip_leader": "10.104.11.99",
     "ip_follower": "10.104.11.71",
     "porta_garra": "auto",          # "auto" detecta pela câmera do punho
+    "abertura_garra": 61.0,         # % do curso ao abrir (61 % = posição 99 de 255)
     "amortecimento": 0.015,         # 0..1
     "ganho_forca": 2.0,             # 0..2
     "f_entra_force": 1.1,           # N
@@ -31,6 +32,7 @@ PADROES = {
 
 # (mínimo, máximo) para os números; protege contra valores perigosos.
 LIMITES = {
+    "abertura_garra": (5.0, 100.0),
     "amortecimento": (0.0, 1.0),
     "ganho_forca": (0.0, 2.0),
     "f_entra_force": (0.2, 20.0),

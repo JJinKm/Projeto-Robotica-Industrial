@@ -84,7 +84,6 @@ T_CALIBRACAO = 1.5          # s
 
 # Garra: botão na entrada digital 16 do leader (ferramenta).
 BOTAO_GARRA = 16
-POS_ABERTA_GARRA = 100
 
 # Home
 JOINT_HOME = [-1.57, -1.57, -1.57, -1.57, 1.57, 0.0]
@@ -132,6 +131,7 @@ class _JoshuaRTDEWorker(QThread):
         self._pause_requested = threading.Event()
         self._tracking_ready = threading.Event()
         self._commands: queue.Queue[str] = queue.Queue()
+        self._abertura_pedida = None   # % da garra ajustado na tela durante a operação
         self._info = {"leader": "—", "mao_lider": None, "f_follower": None, "reflexao": "—", "garra": "—"}
 
     # --- comandos vindos da interface (thread da GUI) ---------------------
@@ -151,6 +151,9 @@ class _JoshuaRTDEWorker(QThread):
 
     def request_recalibrate(self):
         self._commands.put("recalibrar")
+
+    def request_abertura(self, pct: float):
+        self._abertura_pedida = float(pct)
 
     # --- auxiliares --------------------------------------------------------
     def _status(self, texto, nivel="info"):
@@ -336,9 +339,10 @@ class _JoshuaRTDEWorker(QThread):
     def _conectar_garra(self):
         try:
             try:
-                from garra_robotiq import Garra
+                from garra_robotiq import Garra, posicao_aberta
             except ImportError:
-                from .garra_robotiq import Garra
+                from .garra_robotiq import Garra, posicao_aberta
+            self._posicao_aberta = posicao_aberta
             porta = self.cfg["porta_garra"]
             garra = Garra(None if porta == "auto" else porta)
         except Exception as error:
@@ -355,9 +359,13 @@ class _JoshuaRTDEWorker(QThread):
 
             garra.conectar(cancelar=cancelar)
             garra.ativar()
-            garra.mover(POS_ABERTA_GARRA)
+            garra.pos_aberta = posicao_aberta(self.cfg["abertura_garra"])
+            garra.mover(garra.pos_aberta)
             garra.fechada = False
-            self._status(f"Garra ativa na {garra.porta}.")
+            self._status(
+                f"Garra ativa na {garra.porta} (abertura {self.cfg['abertura_garra']:.0f} %, "
+                f"posição {garra.pos_aberta} de 255)."
+            )
             self._info_set(garra="aberta")
             return garra
         except Exception as error:
@@ -538,6 +546,14 @@ class _JoshuaRTDEWorker(QThread):
                     self._status("Acompanhamento retomado.")
 
                 period_start = follower_control.initPeriod()
+
+                if garra is not None and self._abertura_pedida is not None:
+                    pct, self._abertura_pedida = self._abertura_pedida, None
+                    self.cfg["abertura_garra"] = pct
+                    garra.pos_aberta = self._posicao_aberta(pct)
+                    if not garra.fechada:
+                        garra.mover(garra.pos_aberta)
+                    self._status(f"Abertura da garra: {pct:.0f} % (posição {garra.pos_aberta} de 255).")
 
                 if garra is not None:
                     msg = garra.atualizar_botao(master_receive.getDigitalInState(BOTAO_GARRA))
@@ -788,6 +804,10 @@ class JoshuaController(QObject):
         if self.ativo():
             self.worker.request_recalibrate()
 
+    def ajustar_abertura(self, pct: float):
+        if self.ativo():
+            self.worker.request_abertura(pct)
+
     def parar(self):
         """Não bloqueia a interface: o worker encerra e emite o estado final."""
         if self.ativo():
@@ -840,6 +860,7 @@ class AegisRTDEApp(AegisApp):
         self.controlador.telemetry_changed.connect(self._receber_telemetria)
         self.controlador.forca_changed.connect(self.add_force_sample)
         self.recalibrar_solicitado.connect(self.controlador.recalibrar)
+        self.settings_widgets["abertura_garra"].valueChanged.connect(self._abertura_alterada)
         self.controlador.state_changed.connect(self._ao_mudar_estado)
         self._telemetria = _TelemetriaDoControle()
 
@@ -853,23 +874,35 @@ class AegisRTDEApp(AegisApp):
         self.add_log(text, nivel)
         self.set_message(text, nivel)
 
+    def _abertura_alterada(self, pct: float):
+        """Com os robôs conectados, a abertura vale na hora e fica salva."""
+        if not self.controlador.ativo():
+            return
+        self.controlador.ajustar_abertura(pct)
+        try:
+            self.config = aegis_config.salvar({**self.config, "abertura_garra": pct})
+        except OSError:
+            pass
+
     def _solicitar_inicio(self):
         self.controlador.master_ip = self.ur3e_ip.text().strip()
         self.controlador.follower_ip = self.ur5e_ip.text().strip()
-        # Usa os parâmetros salvos; os IPs digitados também ficam salvos.
-        cfg = dict(self.config)
-        cfg["ip_leader"] = self.controlador.master_ip
-        cfg["ip_follower"] = self.controlador.follower_ip
-        if (cfg["ip_leader"], cfg["ip_follower"]) != (self.config["ip_leader"], self.config["ip_follower"]):
+        # Usa o que está na tela Configurações (e os IPs digitados); se algo
+        # mudou sem apertar Salvar, salva agora para não iniciar com valores antigos.
+        cfg = aegis_config._validar(self._ler_configuracoes())
+        if cfg != self.config:
             try:
                 self.config = aegis_config.salvar(cfg)
+                self._mostrar_configuracoes(self.config)
+                self._aplicar_escala_grafico()
+                self.add_log("Configurações alteradas salvas ao iniciar.")
             except OSError:
                 pass
         self.controlador.cfg = cfg
         self.add_log(
             "Parâmetros: amortecimento {amortecimento:.3f}, ganho {ganho_forca:.2f}, "
             "guiar acima de {f_entra_force:.1f} N, reflexão {r} (ganho {k_reflexao:.2f}, "
-            "zona morta {zona_morta_reflexao:.0f} N, máx {fmax_reflexao:.1f} N), garra {porta_garra}.".format(
+            "zona morta {zona_morta_reflexao:.0f} N, máx {fmax_reflexao:.1f} N), garra {porta_garra} (abertura {abertura_garra:.0f} %).".format(
                 r="ligada" if cfg["reflexao"] else "desligada", **cfg)
         )
         self.telemetry_status.setText("Conectando aos robôs...")

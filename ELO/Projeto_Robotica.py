@@ -107,6 +107,9 @@ QLineEdit:disabled { color:#7E9585; border-color:#1B3524; }
 QDoubleSpinBox { background:#07170F; color:#EDF5ED; border:1px solid #31553A; border-radius:8px; padding:7px 8px; min-width:110px; selection-background-color:#4C8C2E; }
 QDoubleSpinBox:disabled, QComboBox:disabled, QCheckBox:disabled { color:#7E9585; border-color:#1B3524; }
 QCheckBox { spacing:8px; }
+QSlider::groove:horizontal { height:6px; background:#10271A; border:1px solid #244B33; border-radius:3px; }
+QSlider::sub-page:horizontal { background:#91EA32; border-radius:3px; }
+QSlider::handle:horizontal { background:#B5FF5B; width:14px; margin:-5px 0; border-radius:7px; }
 QCheckBox::indicator { width:18px; height:18px; border:1px solid #47763B; border-radius:5px; background:#07170F; }
 QCheckBox::indicator:checked { background:#91EA32; border-color:#91EA32; }
 QPushButton#selected { background:#28562B; color:#C0FF67; border:1px solid #5E9E36; }

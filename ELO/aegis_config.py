@@ -15,10 +15,13 @@ PADROES = {
     "ip_leader": "10.104.11.99",
     "ip_follower": "10.104.11.71",
     "porta_garra": "auto",          # "auto" detecta pela câmera do punho
+    "ip_garra": "",                 # IP[:porta] do PC com ponte_garra.py; vazio = USB local
+    "abertura_garra": 61.0,         # % do curso ao abrir (61 % = posição 99 de 255)
     "amortecimento": 0.015,         # 0..1
     "ganho_forca": 2.0,             # 0..2
     "f_entra_force": 1.1,           # N
     "f_sai_force": 0.6,             # N
+    "corrigir_payload": True,       # estima a massa da ferramenta do leader no Home
     "reflexao": True,
     "k_reflexao": 0.1,              # N no leader por N no follower
     "zona_morta_reflexao": 60.0,    # N (gravação real: falsos contatos até ~53 N)
@@ -30,6 +33,7 @@ PADROES = {
 
 # (mínimo, máximo) para os números; protege contra valores perigosos.
 LIMITES = {
+    "abertura_garra": (5.0, 100.0),
     "amortecimento": (0.0, 1.0),
     "ganho_forca": (0.0, 2.0),
     "f_entra_force": (0.2, 20.0),

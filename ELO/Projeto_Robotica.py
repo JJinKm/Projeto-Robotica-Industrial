@@ -30,6 +30,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+# Configurações que podem mudar com os robôs conectados (valem na hora).
+AJUSTE_AO_VIVO = {"abertura_garra"}
+
 try:
     from . import aegis_config
     from .robot_view import RobotArmView
@@ -104,6 +107,9 @@ QLineEdit:disabled { color:#7E9585; border-color:#1B3524; }
 QDoubleSpinBox { background:#07170F; color:#EDF5ED; border:1px solid #31553A; border-radius:8px; padding:7px 8px; min-width:110px; selection-background-color:#4C8C2E; }
 QDoubleSpinBox:disabled, QComboBox:disabled, QCheckBox:disabled { color:#7E9585; border-color:#1B3524; }
 QCheckBox { spacing:8px; }
+QSlider::groove:horizontal { height:6px; background:#10271A; border:1px solid #244B33; border-radius:3px; }
+QSlider::sub-page:horizontal { background:#91EA32; border-radius:3px; }
+QSlider::handle:horizontal { background:#B5FF5B; width:14px; margin:-5px 0; border-radius:7px; }
 QCheckBox::indicator { width:18px; height:18px; border:1px solid #47763B; border-radius:5px; background:#07170F; }
 QCheckBox::indicator:checked { background:#91EA32; border-color:#91EA32; }
 QPushButton#selected { background:#28562B; color:#C0FF67; border:1px solid #5E9E36; }
@@ -426,6 +432,7 @@ class AegisApp(QWidget):
         self.indicator_values = {}
         for col, (key, caption) in enumerate((
             ("leader", "Leader"),
+            ("mao_lider", "Mão no leader"),
             ("f_follower", "Força no follower"),
             ("reflexao", "Reflexão de força"),
             ("garra", "Garra"),
@@ -439,7 +446,7 @@ class AegisApp(QWidget):
             value = label("—", "metricValue")
             tile_layout.addWidget(value)
             self.indicator_values[key] = value
-            indicators.addWidget(tile, col // 4, col % 4)
+            indicators.addWidget(tile, col // 5, col % 5)
         box.addLayout(indicators)
         layout.addWidget(widget)
 
@@ -596,14 +603,18 @@ class AegisApp(QWidget):
         # IPs só podem mudar com os robôs desconectados.
         self.ur3e_ip.setEnabled(desligado)
         self.ur5e_ip.setEnabled(desligado)
-        # Parâmetros também só mudam com os robôs desconectados.
-        for nome in ("settings_panel", "botao_salvar_config", "botao_padroes_config"):
+        # Parâmetros só mudam com os robôs desconectados, menos a abertura
+        # da garra, que se ajusta na hora vendo a garra.
+        for chave, campo in getattr(self, "settings_widgets", {}).items():
+            campo.setEnabled(desligado or chave in AJUSTE_AO_VIVO)
+        for nome in ("botao_salvar_config", "botao_padroes_config"):
             widget = getattr(self, nome, None)
             if widget is not None:
                 widget.setEnabled(desligado)
         if hasattr(self, "settings_status"):
             self.settings_status.setText(
-                "" if desligado else "Pressione Parar para alterar os parâmetros."
+                "" if desligado else
+                "Pressione Parar para alterar os parâmetros. A abertura da garra muda na hora."
             )
         if desligado:
             self.set_indicators({})  # sem controle ativo, nada a indicar
@@ -617,14 +628,18 @@ class AegisApp(QWidget):
 
     def set_indicators(self, info):
         f = info.get("f_follower")
+        m = info.get("mao_lider")
         valores = {
             "leader": info.get("leader", "—"),
+            # Força da mão no leader já sem o desvio do sensor.
+            "mao_lider": "—" if m is None else f"{m:.1f} N",
             "f_follower": "—" if f is None else f"{f:.0f} N",
             "reflexao": info.get("reflexao", "—"),
             "garra": info.get("garra", "—"),
         }
         for key, value in valores.items():
-            self.indicator_values[key].setText(str(value).capitalize() if key != "f_follower" else value)
+            numerico = key in ("f_follower", "mao_lider")
+            self.indicator_values[key].setText(value if numerico else str(value).capitalize())
 
     @staticmethod
     def _set_level(widget, nivel):
@@ -945,8 +960,16 @@ class AegisApp(QWidget):
         for porta in aegis_config.portas_seriais():
             self.porta_garra.addItem(porta, porta)
         self.settings_widgets["porta_garra"] = self.porta_garra
-        secao("Garra", "Porta serial da garra Robotiq (passa pela câmera do punho).", [
+        self.ip_garra = QLineEdit()
+        self.ip_garra.setPlaceholderText("vazio = USB local")
+        self.settings_widgets["ip_garra"] = self.ip_garra
+        secao("Garra", "Porta serial e abertura da garra Robotiq (passa pela câmera do punho).", [
             ("Porta", self.porta_garra, "Use Automática, a menos que a garra não seja encontrada."),
+            ("Garra remota", self.ip_garra,
+             "IP do computador com o USB da garra rodando o ponte_garra (ou IP:porta). "
+             "Preenchido, ignora a porta acima."),
+            ("Abertura", numero("abertura_garra", "%", 0, 5, ""),
+             "Quanto a garra abre ao soltar o botão. 100 %: totalmente aberta."),
         ])
 
         secao("Leader", "Como o UR3e responde à mão do operador.", [
@@ -958,6 +981,9 @@ class AegisApp(QWidget):
              "Acima disso o leader sai do teach mode e passa a seguir a mão."),
             ("Força para soltar", numero("f_sai_force", "N", 1, 0.1, ""),
              "Abaixo disso o leader volta ao teach mode (parado). Fica abaixo da força para guiar."),
+            ("Corrigir payload", self._checkbox("corrigir_payload", "Estimar no Home"),
+             "Mede a massa real da ferramenta do UR3e e aplica só durante a sessão. "
+             "Payload errado faz o leader descer sozinho em teach mode."),
         ])
 
         self.reflexao_ativa = QCheckBox("Ativada")
@@ -990,6 +1016,11 @@ class AegisApp(QWidget):
         layout.addStretch()
         self._mostrar_configuracoes(self.config)
 
+    def _checkbox(self, chave, texto):
+        caixa = QCheckBox(texto)
+        self.settings_widgets[chave] = caixa
+        return caixa
+
     def _mostrar_configuracoes(self, cfg):
         for chave, campo in self.settings_widgets.items():
             valor = cfg[chave]
@@ -997,6 +1028,8 @@ class AegisApp(QWidget):
                 campo.setValue(valor)
             elif isinstance(campo, QCheckBox):
                 campo.setChecked(bool(valor))
+            elif isinstance(campo, QLineEdit):
+                campo.setText(str(valor))
             elif isinstance(campo, QComboBox):
                 indice = campo.findData(valor)
                 if indice < 0:  # porta salva que não está conectada agora
@@ -1011,6 +1044,8 @@ class AegisApp(QWidget):
                 cfg[chave] = campo.value()
             elif isinstance(campo, QCheckBox):
                 cfg[chave] = campo.isChecked()
+            elif isinstance(campo, QLineEdit):
+                cfg[chave] = campo.text().strip()
             elif isinstance(campo, QComboBox):
                 cfg[chave] = campo.currentData()
         cfg["ip_leader"] = self.ur3e_ip.text().strip()

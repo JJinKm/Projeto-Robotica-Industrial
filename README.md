@@ -5,7 +5,7 @@ Interface AEGIS para inspeção robótica remota, com UR3e (Leader) e UR5e (Foll
 ## Abrir no Windows
 
 1. Instale o Python 3.12 (64 bits) e clone ou baixe esta branch do repositório.
-2. Na pasta `Projeto-Robotica-Industrial`, dê dois cliques em **`Iniciar_ELO.bat`** para abrir o AEGIS.
+2. Na pasta `Projeto-Robotica-Industrial`, dê dois cliques em **`Iniciar_AEGIS.bat`** para abrir o AEGIS.
 3. Na primeira abertura, o iniciador cria um ambiente Python curto em `%LOCALAPPDATA%\ELO\elo-rtde-env`, instala as dependências listadas em `requirements.txt` e baixa as malhas 3D UR3e/UR5e para `%LOCALAPPDATA%\ELO\models`. Essa etapa precisa de internet.
 4. Nas próximas vezes, dê dois cliques no mesmo arquivo.
 
